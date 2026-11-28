@@ -82,7 +82,9 @@ def tokenizer():
 
 def chat(tok, user: str, system: str | None = None) -> str:
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}]
-    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    # Hybrid Qwen3 models think by default; every arm answers directly.
+    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                   enable_thinking=False)
 
 
 def llm(max_len=131072, lora=False):
@@ -217,6 +219,12 @@ def train_examples(out: Path, arm: str, n: int):
             head, _, rest = text.partition("\n")
             ex.append((head + "\n", rest))
         return ex
+    if arm == "replaymatched":
+        # Control for "more data = more optimizer steps": the smallest archive,
+        # repeated so the run takes as many steps as replay on n episodes.
+        base = train_examples(out, "replay", min(NS))
+        reps = math.ceil(n / len(base))
+        return (base * reps)[:n]
     if arm == "dream":
         dreams = [x for x in jload(out / "dreams.json") if x["first_episode"] < n]
         return [(x["q"], x["a"]) for x in dreams]
@@ -231,7 +239,7 @@ def stage_train(out: Path, arm: str, epochs=2, lr=1e-4, bsz=8, max_len=1024):
     tok = tokenizer()
     for n in NS:
         dest = out / "lora" / f"{arm}_{n}"
-        if (dest / "adapter_config.json").exists():
+        if (dest / "adapter_config.json").exists() or (arm == "replaymatched" and n == min(NS)):
             continue
         ex = train_examples(out, arm, n)
         model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16).cuda()
@@ -351,7 +359,7 @@ def stage_eval(out: Path):
             run(f"rules+knn@{b}|{n}",
                 [with_memory(q, rules, R.context(e["policy"], b)) for q, e in zip(sq, ev["struct"])],
                 [with_memory(q, rules, R.context(f["host"], b)) for q, f in zip(fq, ev["fact"])])
-        for arm in ("replay", "dream"):
+        for arm in ("replay", "replaymatched", "dream"):
             lp = out / "lora" / f"{arm}_{n}"
             if (lp / "adapter_config.json").exists():
                 run(f"{arm}|{n}", sq, fq, lora=str(lp))
@@ -385,6 +393,24 @@ def stage_report(out: Path):
                      "fact_pos_seen1_4": acc(x for x in f if x["listed"] and 1 <= ex.get(x["host"], 0) <= 4),
                      "fact_pos_seen5plus": acc(x for x in f if x["listed"] and ex.get(x["host"], 0) >= 5)})
     rows.sort(key=lambda r: (r["N"], r["arm"]))
+    # Paired bootstrap (same eval items) of each weights arm minus knn at the
+    # smallest budget, on grade and severity accuracy: the pre-registered test.
+    rng = random.Random(0)
+    kb = f"knn@{BUDGETS[0]}"
+    tests = []
+    for key, r in res.items():
+        arm, _, n = key.partition("|")
+        if arm not in ("replay", "replaymatched", "dream") or f"{kb}|{n}" not in res:
+            continue
+        k = res[f"{kb}|{n}"]["struct"]
+        for metric in ("grade_ok", "sev_ok"):
+            d = [float(a[metric]) - float(b[metric]) for a, b in zip(r["struct"], k)]
+            boots = sorted(sum(rng.choice(d) for _ in d) / len(d) for _ in range(2000))
+            tests.append({"arm": arm, "N": int(n), "metric": metric, "diff": round(sum(d) / len(d), 3),
+                          "ci95": [round(boots[50], 3), round(boots[1949], 3)]})
+    jdump(tests, out / "tests.json")
+    for t in sorted(tests, key=lambda t: (t["N"], t["arm"], t["metric"])):
+        print("TEST", t)
     jdump(rows, out / "report.json")
     cols = list(rows[0])
     print("\t".join(cols))
