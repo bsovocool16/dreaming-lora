@@ -4,6 +4,17 @@
 #   bash run_pod.sh            full pilot
 #   SMOKE=1 bash run_pod.sh    tiny end-to-end check (~10 min)
 set -euo pipefail
+# The pod stops itself when this script exits, success or failure, so it can
+# never sit idle on GPU billing. Stopping keeps /workspace (only disk is billed),
+# so results stay retrievable; terminate the pod after copying them off.
+# KEEP_POD=1 disables this. FINAL_HOOK, if set, runs first (e.g. an upload).
+cleanup() {
+  [ -n "${FINAL_HOOK:-}" ] && bash -c "$FINAL_HOOK" || true
+  if [ "${KEEP_POD:-0}" != 1 ] && [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null; then
+    runpodctl stop pod "$RUNPOD_POD_ID" || true
+  fi
+}
+trap cleanup EXIT
 BRANCH=${BRANCH:-claude/project-thread-17on52}
 WORK=${WORK:-/workspace}
 OUT=${OUT:-$WORK/pilot_out}
